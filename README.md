@@ -80,3 +80,4 @@ The report uses the live explorer response available when you generate it. A wal
 Live tracing has a 1–6 hop selector and bounded provider requests. BTC and LTC amounts are integers in base units in JSON and decimal asset amounts in the browser. The fictional ledger verifies transaction and block hashes, exact outpoint availability, and value conservation before a review or trace.
 
 Run `python3 -m unittest -v` for ledger integrity, both trace directions, wallet-review rules, the practicals workflow, and live adapter fixtures.
+# ChainLens
