@@ -1,0 +1,2 @@
+# ChainLens uses only the Python standard library (Python 3.10+).
+# No third-party runtime packages are required.
