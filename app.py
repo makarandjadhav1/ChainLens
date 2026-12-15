@@ -1,6 +1,9 @@
 """Run ChainLens from a terminal or directly in PyCharm."""
 
 import argparse
+import logging
+import re
+import sqlite3
 import json
 import webbrowser
 from dataclasses import dataclass, replace
@@ -8,14 +11,27 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
+from bitcoin_core import BitcoinCoreSource, RPC_DOCS
+from blocks import BLOCK_HASH, BlockTrace, UnknownBlock
 from chains import HISTORIC, HISTORY_SOURCES, NETWORKS, EsploraSource, historical_source
 from investigation import AddressConnections, InvestigationReport, WalletReview
 from ledger import TrainingLedger
-from presentation import DATASETS, DIRECTIONS, InvestigationView, TraceView, WalletReviewView, flow_columns
+from ethereum import EthereumProvider, EthereumInvestigation
+from evidence import EvidenceManager
+from merkle import MerkleService
+from time import monotonic
+from runtime import Cancelled, Configuration, Operation, now
+from services import SearchService, NetworkMonitor, TransactionService, BlockService
+from workspace import PAGES, WorkspaceView
+from presentation import BlockView, DATASETS, DIRECTIONS, InvestigationView, TraceView, WalletReviewView, flow_columns
 from tracing import LocalSource, SourceError, TransactionTrace, UnknownTransaction
 
 ROOT = Path(__file__).resolve().parent
 STATIC = {
+    "/analysis.js": ("analysis.js", "text/javascript; charset=utf-8"),
+    "/workspace.css": ("workspace.css", "text/css; charset=utf-8"),
+    "/workspace.js": ("workspace.js", "text/javascript; charset=utf-8"),
+    "/graph.js": ("graph.js", "text/javascript; charset=utf-8"),
     "/style.css": ("style.css", "text/css; charset=utf-8"),
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
     "/briefing.pptx": ("ChainLens-Briefing.pptx",
@@ -32,6 +48,7 @@ class TraceQuery:
     direction: str
     output: int | None
     wallet: str | None = None
+    limit: int = 100
 
 
 @dataclass(frozen=True)
@@ -64,21 +81,24 @@ class ChainLens:
         network = params.get("network", "btc") if mode == "live" else "btc"
         if network not in NETWORKS:
             raise ValueError("Choose Bitcoin or Litecoin.")
-        target = params.get("target", {"demo": self.default_target, "history": HISTORIC, "live": ""}[mode])
+        target = params.get("target", {"demo": self.default_target, "history": HISTORIC, "live": "", "core": ""}[mode])
         direction = params.get("direction", "backward" if path == "/report" and mode == "demo" else "both")
         if direction not in DIRECTIONS:
             raise ValueError("Choose a valid trace direction.")
         try:
-            depth = int(params.get("depth", "3" if mode == "demo" else "1"))
+            depth = int(params.get("depth", "3"))
             output = int(params["output"]) if params.get("output") and direction != "backward" else None
         except ValueError as error:
             raise ValueError("Enter a valid trace depth and output number.") from error
-        if depth not in range(1, 7):
-            raise ValueError("Choose a depth from 1 to 6 hops.")
-        wallet = params.get("wallet", "").strip() if mode != "history" else ""
+        if depth not in range(1, 33):
+            raise ValueError("Choose a depth from 1 to 32 hops.")
+        wallet = params.get("wallet", "").strip() if mode in ("demo", "live") else ""
         if wallet:
             wallet = self._address(WalletQuery(mode, network, wallet))
-        return TraceQuery(mode, network, target.strip().lower(), depth, direction, output, wallet or None)
+        limit = int(params.get("limit", 100))
+        if not 1 <= limit <= 250:
+            raise ValueError("Choose 1 to 250 nodes.")
+        return TraceQuery(mode, network, target.strip().lower(), depth, direction, output, wallet or None, limit)
 
     def wallet_query(self, params):
         mode = params.get("mode", "demo")
@@ -109,7 +129,7 @@ class ChainLens:
         return dict(WalletReview(source).analyze(address),
                     asset="units" if query.mode == "demo" else query.network.upper())
 
-    def trace(self, settings):
+    def trace(self, settings, provider=None):
         mode, network = settings.mode, settings.network
         args = (settings.target, settings.depth, settings.direction, settings.output)
         if mode == "demo":
@@ -118,19 +138,31 @@ class ChainLens:
             report = TransactionTrace(self.history, *args).report()
             report.update(dataset="Bitcoin block 170 walkthrough", provenance="Curated Bitcoin mainnet records",
                           sources=HISTORY_SOURCES)
+        elif mode == "core":
+            core = provider or BitcoinCoreSource()
+            report = TransactionTrace(core, *args, limit=settings.limit).report()
+            report.update(dataset="Bitcoin mainnet", provenance="Local Bitcoin Core node", sources=RPC_DOCS,
+                          node_status=core.status(), block_trace=BlockTrace(core).build(report))
         else:
-            explorer = EsploraSource(network)
-            report = TransactionTrace(explorer, *args, limit=24).report()
+            explorer = provider or EsploraSource(network)
+            report = TransactionTrace(explorer, *args, limit=settings.limit).report()
             retrieved = f"{explorer.base}/api/tx/{settings.target}"
+            sources = {"Focus transaction API": retrieved, "Focus output status API": retrieved + "/outspends"}
+            if focus_block := report["transactions"][0].get("block_hash"):
+                sources["Containing block API"] = f"{explorer.base}/api/block/{focus_block}"
             report.update(dataset=f"{explorer.name} mainnet",
                           provenance=f"{explorer.name} mainnet · public explorer response",
-                          sources={"Focus transaction API": retrieved,
-                                   "Focus output status API": retrieved + "/outspends"})
+                          sources=sources,
+                          block_trace=BlockTrace(explorer).build(report))
         if mode == "demo":
             report.update(network="synthetic", base_unit="training unit", base_units_per_asset=1)
         else:
             report.update(asset=network.upper(), network=f"{network}-mainnet", base_units_per_asset=100_000_000,
                           base_unit="satoshi" if network == "btc" else "litoshi")
+        if network == "btc" and mode != "demo":
+            for edge in report["edges"]:
+                sats = edge["units"]
+                edge.update(satoshis=sats, btc=f"{sats // 100000000}.{sats % 100000000:08}")
         return dict(report, source_mode=mode, wallet=settings.wallet, connections=AddressConnections(report).report())
 
     def investigation(self, settings):
@@ -148,18 +180,149 @@ class ChainLens:
 
     def page(self, settings, report=None, error=None):
         choices = self.history_choices if settings.mode == "history" else self.training_choices
-        return TraceView(settings, choices, report, error).render()
+        review = None
+        if report and settings.mode == "demo":
+            wallet = settings.wallet or (self.default_wallet if settings.target == self.default_target else None)
+            if wallet:
+                review = self.review(WalletQuery("demo", settings.network, wallet))
+        return TraceView(settings, choices, report, error, review=review).render()
+
+    @staticmethod
+    def block(mode, network, block_hash):
+        if not BLOCK_HASH.fullmatch(block_hash):
+            raise ValueError("Enter a 64-character hexadecimal block hash.")
+        if mode == "core":
+            return BitcoinCoreSource().block(block_hash, full=True)
+        if mode == "live" and network in NETWORKS:
+            return EsploraSource(network).block(block_hash, full=True)
+        raise ValueError("Choose Bitcoin Core or a live network to inspect a block.")
 
 
 class Handler(BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        logging.info(json.dumps({"route": self.path.split("?")[0][:50] if hasattr(self,"path") else "-",
+                                 "status": getattr(self, "result_status", None)}))
+
+    def send_response(self, code, message=None):
+        self.result_status = code
+        super().send_response(code, message)
+
     def do_GET(self):
-        url = urlsplit(self.path)
+        host = self.headers.get("Host", "localhost" if self.request_version=="HTTP/1.0" else "")
+        if not re.fullmatch(r"(localhost|127[.]0[.]0[.]1)(:[0-9]{1,5})?", host) or (
+                self.headers.get("Sec-Fetch-Site") == "cross-site" and self.headers.get("Sec-Fetch-Mode") != "navigate"):
+            return self.send_error(403)
+        try:
+            url = urlsplit(self.path)
+            if url.path.startswith("/api/"):
+                action, params = url.path[5:], self.params(url.query)
+                try:
+                    return self.api(action, params)
+                finally:
+                    if getattr(self.server, "server_port", None) and action not in ("vault","network","confirmations","blockstatus","export"):
+                        status = str(getattr(self, "result_status", "failed"))
+                        EvidenceManager.log(action, params.get("q",""), status)
+            if url.path in PAGES:
+                return self.reply(WorkspaceView(url.path, self.params(url.query)).render().encode(), "text/html; charset=utf-8")
+            with Operation().run():
+                return self.legacy(url)
+        except (ValueError, SourceError, Cancelled, sqlite3.Error, OSError, KeyError, TypeError, IndexError, AttributeError, ArithmeticError) as problem:
+            known = isinstance(problem, (SourceError, ValueError, Cancelled))
+            message = str(problem) if known else "Provider data or local storage could not be read."
+            return self.json_reply({"error": message}, self.error_status(problem) if known else 502)
+
+    def json_reply(self, result, status=200):
+        self.reply(json.dumps(result, default=str, allow_nan=False).encode(), "application/json", status)
+
+    def api(self, action, params):
+        if action == "control":
+            if self.headers.get("X-ChainLens") != "local":
+                return self.send_error(403)
+            Operation.control(params.get("job"), params.get("action"))
+            return self.json_reply({"ok": True})
+        if action in ("vault","original","export"):
+            if self.headers.get("X-ChainLens") != "local":
+                return self.send_error(403)
+            if action=="vault":
+                return self.json_reply(EvidenceManager.inventory(int(params.get("page",1))))
+            if action=="original":
+                digest, body = EvidenceManager.original(int(params["id"]))
+                return self.reply(body,"application/octet-stream",filename=digest+".bin")
+            if not re.fullmatch("[0-9a-f]{64}",params.get("digest","")):
+                raise ValueError("Invalid file checksum.")
+            EvidenceManager.log("export",params.get("q",""),params["digest"])
+            return self.json_reply({"ok":True})
+        if action in ("contract","funds"):
+            with Operation(params.get("job",""),int(params.get("budget",Configuration.budget))).run() as job:
+                seconds = int(params.get("seconds",90))
+                if not 1<=seconds<=180:
+                    raise ValueError("Choose 1 to 180 seconds.")
+                job.deadline = monotonic()+seconds
+                provider = EthereumProvider(params.get("evm","geth" if Configuration.local_only else "rpc"))
+                record = EthereumInvestigation(provider).run(action,params.get("q","").strip(),params)
+                if job.state=="cancel":
+                    raise Cancelled("Operation cancelled.")
+                return self.json_reply(dict(kind=action,result=record,network="Ethereum mainnet",retrieved=now(),
+                    sources=job.sources,provider=provider.name,capabilities=provider.capabilities,
+                    warnings=provider.warnings+sorted(job.issues),evidence_enabled=Configuration.evidence))
+        mode = params.get("mode", "live")
+        if mode not in ("live", "core") or params.get("network", "btc") != "btc":
+            raise ValueError("Select a Bitcoin mainnet provider.")
+        if mode == "live" and Configuration.local_only:
+            raise SourceError("Public lookups disabled. Choose Local Bitcoin Core.")
+        value = params.get("q", "").strip()
+        app = self.server.application
+        with Operation(params.get("job", ""), int(params.get("budget", Configuration.budget))).run() as job:
+            provider = BitcoinCoreSource() if mode == "core" else EsploraSource("btc")
+            if action == "merkle":
+                service = MerkleService(provider)
+                subtree = (int(params["level"]),int(params["index"])) if "level" in params else None
+                proof = service.inspect_proof(value,params.get("full")=="1" or bool(subtree),subtree)
+                result = dict(kind=action,result=proof,warnings=service.warnings)
+            elif action == "search":
+                result = SearchService(provider).run(value, params.get("kind", "auto"),
+                                                     int(params.get("page", 1)), params.get("cursor",""))
+            elif action == "trace":
+                query = app.query(dict(params, mode=mode, target=value))
+                trace = app.trace(query, provider)
+                service = TransactionService(provider)
+                result = dict(kind="trace", result=trace, warnings=service.warnings)
+                if any(b.get("metadata_unavailable") for b in trace["block_trace"]["records"]):
+                    service.warnings.append("Some block metadata could not be retrieved.")
+                if trace.get("node_status") and not trace["node_status"]["spender_index_ready"]:
+                    service.warnings.append("A synced txospenderindex is required for historical spending lookups.")
+            elif action == "blockstatus":
+                service = BlockService(provider)
+                block = provider.block(value)
+                height, tip = block["height"], service.tip()
+                active = height <= tip and service.at_height(height) == value
+                result = dict(kind=action, result=dict(in_best_chain=active,
+                              confirmations=tip-height+1 if active else 0), warnings=service.warnings)
+            elif action == "network":
+                monitor = NetworkMonitor(provider)
+                result = dict(kind=action, result=monitor.snapshot(), warnings=monitor.warnings)
+            elif action in ("confirmations", "output"):
+                service = TransactionService(provider)
+                data = service.confirmations(value) if action == "confirmations" else service.output(value, int(params.get("output", -1)))
+                result = dict(kind=action, result=data, warnings=service.warnings)
+            else:
+                raise ValueError("Unsupported lookup.")
+            if job.state == "cancel":
+                raise Cancelled("Operation cancelled.")
+            result.setdefault("warnings", []).extend(sorted(job.issues))
+            result.update(retrieved=now(), provider=provider.name if mode == "core" else "Blockstream Esplora",
+                          network="Bitcoin mainnet", sources=job.sources, evidence_enabled=Configuration.evidence)
+            return self.json_reply(result)
+
+    def legacy(self, url):
         if url.path in STATIC:
             filename, mime = STATIC[url.path]
             path = ROOT / filename
             if not path.is_file():
                 return self.send_error(404)
             return self.reply(path.read_bytes(), mime, filename=filename if path.suffix == ".pptx" else None)
+        if url.path == "/block":
+            return self.block_details(url.query)
         if url.path not in ("/", "/report", "/practical/1", "/practical/3", "/investigation.json"):
             return self.send_error(404)
         if url.path == "/practical/1":
@@ -185,15 +348,32 @@ class Handler(BaseHTTPRequestHandler):
 
     @staticmethod
     def params(query):
-        return {key: values[0] for key, values in parse_qs(query, max_num_fields=16).items()}
+        return {key: values[0] for key, values in parse_qs(query, max_num_fields=28).items()}
 
     @staticmethod
     def error_status(error):
         if isinstance(error, SourceError):
             return 502
-        if isinstance(error, UnknownTransaction):
+        if isinstance(error, (UnknownTransaction, UnknownBlock)):
             return 404
         return 400
+
+    def block_details(self, query):
+        mode, network = "live", "btc"
+        try:
+            params = self.params(query)
+            mode = params.get("mode", "live")
+            network = params.get("network", "btc")
+            block_hash = params.get("hash", "").strip().lower()
+            page = int(params.get("page", "1"))
+            if page < 1:
+                raise ValueError("Choose a positive page number.")
+            record = self.server.application.block(mode, network, block_hash)
+            view = BlockView(mode, network, record=record, page=page)
+            return self.reply(view.render().encode(), "text/html; charset=utf-8")
+        except (ValueError, SourceError) as error:
+            view = BlockView(mode, network, error=error)
+            return self.reply(view.render().encode(), "text/html; charset=utf-8", self.error_status(error))
 
     def trace_or_report(self, path, query):
         application = self.server.application
@@ -202,7 +382,7 @@ class Handler(BaseHTTPRequestHandler):
         json_download = path in ("/report", "/investigation.json")
         try:
             settings = application.query(self.params(query), path)
-            if settings.mode == "live" and not settings.target:
+            if settings.mode in ("live", "core") and not settings.target:
                 if json_download or investigation:
                     raise ValueError("Run a trace for a transaction ID first.")
                 report = None
@@ -230,6 +410,9 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", mime)
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; object-src 'none'; base-uri 'none'; form-action 'self'")
         self.send_header("X-Content-Type-Options", "nosniff")
         if filename:
             self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
@@ -247,12 +430,13 @@ class ChainLensServer(ThreadingHTTPServer):
 
 
 def main():
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--no-browser", action="store_true")
     args = parser.parse_args()
     with ChainLensServer(("127.0.0.1", args.port), ChainLens()) as server:
-        url = f"http://127.0.0.1:{server.server_port}"
+        url = f"http://127.0.0.1:{server.server_port}/overview"
         print(f"ChainLens is running at {url}", flush=True)
         if not args.no_browser:
             webbrowser.open(url)

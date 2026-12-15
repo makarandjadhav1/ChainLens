@@ -6,8 +6,9 @@ from datetime import datetime, timezone
 from http.client import HTTPException
 from time import monotonic
 from urllib.error import HTTPError
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from runtime import Configuration, Operation, PublicHTTP
 
+from blocks import BLOCK_HASH, BlockRecord, UnknownBlock
 from tracing import LocalSource, SourceError, UnknownTransaction, WalletHistory
 
 NETWORKS = {
@@ -51,17 +52,13 @@ def historical_source():
     ])
 
 
-class NoRedirect(HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
-
-
 class EsploraSource:
     def __init__(self, network):
         self.name, self.base = NETWORKS[network]
-        self.opener = build_opener(NoRedirect())
-        self.deadline = monotonic() + 12
-        self.requests_remaining = 32
+        self.raw = {}
+        self.spending_rows = {}
+        self.deadline = monotonic() + 90
+        self.requests_remaining = Configuration.budget
         self.transactions = {}
 
     def get(self, txid, suffix=""):
@@ -70,25 +67,34 @@ class EsploraSource:
         return self._get_json(f"tx/{txid}{suffix}")
 
     def _get_json(self, endpoint):
-        remaining = self.deadline - monotonic()
-        if self.requests_remaining <= 0 or remaining <= 0:
+        return self._read(endpoint)
+
+    def text(self, endpoint):
+        return self._read(endpoint, text=True)
+
+    def _read(self, endpoint, text=False):
+        if not re.fullmatch(r"[a-zA-Z0-9/-]+", endpoint):
+            raise ValueError("Invalid explorer path.")
+        if not Operation.current.get() and (self.requests_remaining <= 0 or monotonic() >= self.deadline):
             raise SourceError("Explorer lookup budget reached.")
         self.requests_remaining -= 1
-        request = Request(f"{self.base}/api/{endpoint}",
-                          headers={"User-Agent": "ChainLens/2", "Accept": "application/json"})
+        # Only hash-addressed immutable content may survive a chain reorganization.
+        immutable = re.fullmatch(r"(block/[0-9a-f]{64}(/header|/txids)?|tx/[0-9a-f]{64}/hex)", endpoint)
         try:
-            with self.opener.open(request, timeout=min(remaining, 4)) as response:
-                body = response.read(4_000_001)
-                if len(body) > 4_000_000:
-                    raise SourceError("Explorer response exceeded the size limit.")
-                return json.loads(body)
+            body = PublicHTTP.get(self.base.split("/")[-1], "/api/" + endpoint, 6, 86400 if immutable else 0)
+            return body.decode("ascii").strip() if text else json.loads(body)
         except HTTPError as error:
+            error.close()
             if endpoint.startswith("address/") and error.code in (400, 404):
                 raise ValueError(f"The {self.name} explorer did not recognize that address.") from error
             if error.code == 404:
+                if endpoint.startswith(("block/", "block-height/")):
+                    raise UnknownBlock(f"Block data was not found on {self.name}.") from error
                 if endpoint.endswith("/outspends"):
                     raise SourceError("Explorer did not return spending records.") from error
                 raise UnknownTransaction(f"Transaction was not found on {self.name}.") from error
+            if error.code == 429:
+                raise SourceError("Explorer rate limit (HTTP 429). Wait before retrying.") from error
             raise SourceError(f"{self.name} explorer returned HTTP {error.code}.") from error
         except (OSError, HTTPException, ValueError) as error:
             raise SourceError(f"{self.name} explorer could not be reached or returned invalid data.") from error
@@ -96,7 +102,9 @@ class EsploraSource:
     def transaction(self, txid):
         if txid in self.transactions:
             return self.transactions[txid]
-        transaction = self._normalize(self.get(txid), txid)
+        data = self.get(txid)
+        transaction = self._normalize(data, txid)
+        self.raw[txid] = data
         self.transactions[txid] = transaction
         return transaction
 
@@ -133,7 +141,9 @@ class EsploraSource:
             tx = dict(id=txid, label=f"{txid[:10]}…{txid[-6:]}", inputs=inputs, outputs=outputs,
                       confirmed=status["confirmed"], block=height,
                       block_time=timestamp, block_hash=status.get("block_hash"),
-                      coinbase=coinbase, fee=fee, previous_outputs=previous)
+                      coinbase=coinbase, fee=fee, previous_outputs=previous,
+                      version=data.get("version"), weight=data.get("weight"), size=data.get("size"),
+                      locktime=data.get("locktime"))
         except (AttributeError, IndexError, KeyError, TypeError, ValueError) as error:
             raise SourceError("Explorer returned unsupported transaction data.") from error
         return tx
@@ -170,6 +180,36 @@ class EsploraSource:
             return normalized
         raise ValueError(f"Enter a transparent {network_name} mainnet wallet address.")
 
+    def block(self, block_hash, *, full=False):
+        if not BLOCK_HASH.fullmatch(block_hash):
+            raise ValueError("Enter a 64-character hexadecimal block hash.")
+        endpoint = f"block/{block_hash}"
+        data = self._get_json(endpoint)
+        try:
+            record = BlockRecord.validate(BlockRecord.esplora(data), block_hash)
+        except (AttributeError, KeyError, TypeError, ValueError) as error:
+            raise SourceError("Explorer returned unsupported block data.") from error
+        if not full:
+            return record
+        try:
+            status = self._get_json(endpoint + "/status")
+            record.update(in_best_chain=status.get("in_best_chain"), next_hash=status.get("next_best") if status.get("in_best_chain") is True else None)
+            BlockRecord.validate(record, block_hash)
+        except (AttributeError, ValueError, SourceError):
+            record.pop("next_hash", None)
+        if record.get("in_best_chain") is True:
+            try:
+                tip = self._get_json("blocks/tip/height")
+                if type(tip) is int and tip >= record["height"]:
+                    record["confirmations"] = tip - record["height"] + 1
+            except SourceError:
+                pass
+        try:
+            record["transaction_ids"] = BlockRecord.txids(self._get_json(endpoint + "/txids"))
+        except (ValueError, SourceError):
+            record["detail_warning"] = "The explorer supplied metadata without the block's transaction list."
+        return record
+
     def outspends(self, tx):
         data = self.get(tx["id"], "/outspends")
         try:
@@ -184,6 +224,7 @@ class EsploraSource:
                     spends.append((row["txid"], row["vin"]))
                 else:
                     raise ValueError
+            self.spending_rows[tx["id"]] = data
             return spends
         except (KeyError, TypeError, ValueError) as error:
             raise SourceError("Explorer returned incomplete spending records.") from error

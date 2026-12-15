@@ -1,0 +1,4 @@
+# Python 3.10+. The existing BTC stack works without optional Ethereum packages.
+web3>=7.12,<8
+trie>=3.1,<4
+rlp>=4,<5

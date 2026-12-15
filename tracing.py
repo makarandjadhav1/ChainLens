@@ -70,8 +70,8 @@ class TransactionTrace:
     """Run a single trace and retain the records used to construct it."""
 
     def __init__(self, source: TransactionSource, target, depth, direction="both", output=None, *, limit=48):
-        if depth not in range(1, 7):
-            raise ValueError("Choose a depth from 1 to 6 hops.")
+        if depth not in range(1, 33):
+            raise ValueError("Choose a depth from 1 to 32 hops.")
         if direction not in ("backward", "forward", "both"):
             raise ValueError("Choose a valid trace direction.")
         self.source = source
@@ -95,6 +95,7 @@ class TransactionTrace:
             try:
                 self.spend_cache[tx["id"]] = self.source.outspends(tx)
             except SourceError:
+                self.issues.add("missing_spend_data")
                 self.spend_cache[tx["id"]] = [None] * len(tx["outputs"])
         return self.spend_cache[tx["id"]]
 
@@ -134,7 +135,8 @@ class TransactionTrace:
             return None
 
         key = (parent["id"], vout, child["id"], vin)
-        self.edges[key] = dict(source=parent["id"], output=vout, destination=child["id"], input=vin, **value)
+        self.edges[key] = dict(source=parent["id"], output=vout, destination=child["id"], input=vin,
+                               block=child.get("block"), timestamp=child.get("block_time"), **value)
         return neighbor
 
     def _walk(self, branch):
