@@ -13,7 +13,9 @@ PAGES = {
     "/address": ("Wallet Analysis", "wallet"), "/merkle": ("Merkle Verification", "complete"),
     "/contract": ("Smart Contract Analysis", "scan"), "/funds": ("Fund Backtracing", "flow"),
     "/flow": ("Bitcoin Flow Trace", "flow"), "/vault": ("Evidence Vault", "folder"),
-    "/reports": ("Investigation Reports", "report"), "/settings": ("Settings", "fit")
+    "/reports": ("Investigation Reports", "report"),
+    "/attribution": ("Sender & Receiver Intelligence", "wallet"),
+    "/settings": ("Settings", "fit")
 }
 
 
@@ -108,6 +110,23 @@ CHAINLENS_REQUESTS={Configuration.budget}</pre>
             note = "Local audit and response integrity · No blockchain requests"
             search = '<form id="lookup" hidden><input id="query"><datalist id="recent"></datalist></form>'
             source = '<span id="provider">Local SQLite</span>'
+        if path=="/attribution":
+            note = "Address scoped attribution · public aliases are not legal identities"
+            source = '<span id="provider">Bitcoin / Ethereum mainnet</span>'
+            search = f'''<section class="panel pad"><form id="identity-search">
+              <label>Network<select id="identity-network"><option value="bitcoin">Bitcoin</option>
+              <option value="ethereum">Ethereum</option></select></label>
+              <label>Provider<select id="identity-provider"><option value="live">Blockstream / configured Ethereum RPC</option>
+              <option value="core">Local Bitcoin Core / Geth</option></select></label>
+              <label class="query">Transaction ID<input id="identity-query" maxlength="66" required
+              autocomplete="off" value="{value}" placeholder="64-character transaction ID"></label>
+              <label><input type="checkbox" id="identity-external"> Enable external identity lookups (ENS, Sourcify, licensed labels)</label>
+              <label>Case ID (optional)<input id="identity-case" maxlength="64" autocomplete="off"></label>
+              <label>Case reader or admin token (optional)<input id="identity-case-token" type="password" autocomplete="off"></label>
+              <button class="button">Resolve Identity</button></form>
+              <input id="identity-file" type="file" accept=".csv,.json" hidden>
+              <p>External providers can observe queried addresses. Your lookup preference is saved locally after you enable it.
+              Case tokens stay in this page's memory and are required to view authorized records.</p></section>'''
         if path=="/reports":
             search += f"""<div class="inline"><a href="/merkle?mode={mode}">Bitcoin verification report</a>
             <a href="/contract?mode={mode}">Ethereum analysis report</a>
@@ -118,6 +137,8 @@ CHAINLENS_REQUESTS={Configuration.budget}</pre>
         <button class="quiet" id="pause">Pause</button><button class="quiet" id="cancel">Cancel</button></div>
         <p id="notice" role="status"></p><div id="results"></div><div id="network"></div></div>"""
         html = self.document(title, note, content, 0, source=source)
+        if path=="/attribution":
+            html = html.replace("</body>",'<script src="/attribution.js" defer></script></body>')
         a = html.index('<nav class="practical-nav"')
         b = html.index('</nav>', a)+6
         return (html[:a]+html[b:]).replace('<main>', '<main><nav class="worknav">'+''.join(nav)+'</nav>', 1)

@@ -25,10 +25,12 @@ from services import SearchService, NetworkMonitor, TransactionService, BlockSer
 from workspace import PAGES, WorkspaceView
 from presentation import BlockView, DATASETS, DIRECTIONS, InvestigationView, TraceView, WalletReviewView, flow_columns
 from tracing import LocalSource, SourceError, TransactionTrace, UnknownTransaction
+from attribution import AttributionInvestigation, EntityRegistry, IdentityReportGenerator, CaseIdentityManager, diagnostic
 
 ROOT = Path(__file__).resolve().parent
 STATIC = {
     "/analysis.js": ("analysis.js", "text/javascript; charset=utf-8"),
+    "/attribution.js": ("attribution.js", "text/javascript; charset=utf-8"),
     "/workspace.css": ("workspace.css", "text/css; charset=utf-8"),
     "/workspace.js": ("workspace.js", "text/javascript; charset=utf-8"),
     "/graph.js": ("graph.js", "text/javascript; charset=utf-8"),
@@ -226,10 +228,30 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(WorkspaceView(url.path, self.params(url.query)).render().encode(), "text/html; charset=utf-8")
             with Operation().run():
                 return self.legacy(url)
-        except (ValueError, SourceError, Cancelled, sqlite3.Error, OSError, KeyError, TypeError, IndexError, AttributeError, ArithmeticError) as problem:
+        except (ValueError, SourceError, Cancelled, PermissionError, sqlite3.Error, OSError, KeyError, TypeError, IndexError, AttributeError, ArithmeticError) as problem:
             known = isinstance(problem, (SourceError, ValueError, Cancelled))
             message = str(problem) if known else "Provider data or local storage could not be read."
-            return self.json_reply({"error": message}, self.error_status(problem) if known else 502)
+            return self.json_reply({"error": message}, 403 if isinstance(problem,PermissionError) else self.error_status(problem) if known else 502)
+
+    def do_POST(self):
+        if urlsplit(self.path).path != "/api/case-identities" or self.headers.get("X-ChainLens") != "local":
+            return self.send_error(403)
+        origin = self.headers.get("Origin","")
+        if origin and not re.fullmatch(r"http://(?:localhost|127[.]0[.]0[.]1):[0-9]{1,5}",origin):
+            return self.send_error(403)
+        try:
+            CaseIdentityManager.authorize(self.headers.get("X-Case-Token",""),"admin")
+            size = int(self.headers.get("Content-Length","0"))
+            if not 0 < size <= 1_000_000:
+                raise ValueError("Case import must be at most 1 MB.")
+            manager = CaseIdentityManager(EntityRegistry())
+            media = self.headers.get("Content-Type","").split(";",1)[0]
+            ids = manager.import_records(self.rfile.read(size),media,self.headers.get("X-Case-Actor","local investigator"))
+            return self.json_reply({"created":ids})
+        except PermissionError:
+            return self.json_reply({"error":"Case identity access denied."},403)
+        except (ValueError,SourceError,ImportError) as error:
+            return self.json_reply({"error":str(error)},400)
 
     def json_reply(self, result, status=200):
         self.reply(json.dumps(result, default=str, allow_nan=False).encode(), "application/json", status)
@@ -252,6 +274,64 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("Invalid file checksum.")
             EvidenceManager.log("export",params.get("q",""),params["digest"])
             return self.json_reply({"ok":True})
+        if action == "attribution":
+            network = params.get("network","bitcoin")
+            registry = EntityRegistry()
+            registry.seed_official()
+            with Operation(params.get("job",""),int(params.get("budget",Configuration.budget))).run() as job:
+                try:
+                    record = AttributionInvestigation(registry).run(
+                        params.get("q", "").strip(),network,mode=params.get("mode","live"),
+                        evm=params.get("evm","rpc"),external_identity=params.get("external") == "1",
+                        refresh_ens=params.get("refresh") == "1")
+                except SourceError as error:
+                    message=str(error)
+                    state=("RPC_NOT_CONFIGURED" if "Configure CHAINLENS_ETH_RPC" in message else
+                           "PROVIDER_RATE_LIMITED" if "429" in message or "rate limit" in message.lower() else
+                           "LOOKUP_TIMEOUT" if "timed out" in message.lower() else "RPC_CONNECTION_FAILED")
+                    return self.json_reply({"error":message,"diagnostics":[diagnostic(
+                        "Ethereum JSON-RPC" if network=="ethereum" else "Bitcoin provider",None,
+                        attempted=state!="RPC_NOT_CONFIGURED",found=False,status=state,
+                        error=message,required="CHAINLENS_ETH_RPC or configured mainnet provider" if
+                        network=="ethereum" else "Bitcoin provider")]},502)
+                if params.get("case_id"):
+                    CaseIdentityManager.authorize(self.headers.get("X-Case-Token",""),"reader")
+                    manager = CaseIdentityManager(registry)
+                    case_rows = manager.list(params["case_id"],self.headers.get("X-Case-Actor","local investigator"),
+                                             redacted=params.get("redacted") != "0")
+                    matched = [row for row in case_rows if
+                        row["network"] == network and row["address"] in record["attributions"]]
+                    record["report"]["case_records"] = matched
+                    record["authorized_case_records"] = matched
+                    record["report"]["redacted"] = params.get("redacted") != "0"
+                    record["report"]["evidence_sha256"] = IdentityReportGenerator.checksum(record["report"])
+                    for entry in record["diagnostics"]:
+                        if entry["provider"] == "Authorized case records":
+                            entry.update(lookup_attempted=True,result_found=bool(matched),
+                                         connection_status="AUTHORIZED_MATCH" if matched else "NO_CASE_MATCH")
+                if job.state == "cancel":
+                    raise Cancelled("Operation cancelled.")
+                if params.get("format") == "csv":
+                    return self.reply(IdentityReportGenerator.csv(record["report"]).encode(),
+                                      "text/csv; charset=utf-8",filename="ChainLens-attribution.csv")
+                record["sources"] = job.sources
+                return self.json_reply(record)
+        if action == "case-identities":
+            CaseIdentityManager.authorize(self.headers.get("X-Case-Token",""),"reader")
+            manager = CaseIdentityManager(EntityRegistry())
+            return self.json_reply({"records":manager.list(params.get("case_id",""),
+                self.headers.get("X-Case-Actor","local investigator"),redacted=True)})
+        if action == "address-labels":
+            from attribution import ETH_ADDRESS, BTC_ADDRESS, AddressAttributionService
+            network = params.get("network","")
+            addresses = list(dict.fromkeys(params.get("addresses","").split(",")))
+            if network not in ("ethereum","bitcoin") or len(addresses)>100 or any(
+                not (ETH_ADDRESS if network=="ethereum" else BTC_ADDRESS).fullmatch(a) for a in addresses):
+                raise ValueError("Enter up to 100 addresses on one supported network.")
+            registry = EntityRegistry()
+            registry.seed_official()
+            service = AddressAttributionService(registry)
+            return self.json_reply({"labels":{a:service.address(network,a) for a in addresses}})
         if action in ("contract","funds"):
             with Operation(params.get("job",""),int(params.get("budget",Configuration.budget))).run() as job:
                 seconds = int(params.get("seconds",90))

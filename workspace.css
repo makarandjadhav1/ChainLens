@@ -68,6 +68,19 @@ body.practical-0 { --up:#60a5fa; --accent:#50e4bf; --out:#a78bfa; }
 /* Additional investigation views share the base dashboard tokens. */
 .worknav { flex-wrap:wrap; gap:0 24px; }
 .worknav a { padding:12px 0; }
+.identity-grid { display:grid; grid-template-columns:1fr 1.15fr 1fr; gap:14px; align-items:stretch; }
+.identity-card.sender { border-top:3px solid #60a5fa; }
+.identity-card.receiver { border-top:3px solid #a78bfa; }
+.identity-transfer { border-top:3px solid #50e4bf; }
+.identity-person { display:grid; gap:8px; margin:14px 0; overflow-wrap:anywhere; }
+.identity-person strong { font-size:18px; }
+.identity-person code { white-space:normal; overflow-wrap:anywhere; }
+.identity-badge { display:inline-block; width:max-content; max-width:100%; border:1px solid var(--border); border-radius:20px; padding:3px 9px; color:var(--accent); font-size:11px; }
+.identity-arrow { color:var(--accent); font-size:18px; margin:12px 0; }
+#identity-search label:has(input[type=checkbox]) { display:flex; align-items:center; gap:7px; max-width:190px; }
+#identity-search input[type=checkbox] { width:18px; height:18px; flex:none; }
+@media(max-width:1050px) { .identity-grid { grid-template-columns:1fr; } }
+@media print { .worknav, #identity-search, #provider, .identity-transfer button, #notice { display:none !important; } .identity-grid { grid-template-columns:1fr 1fr; } }
 #work .badge { display:inline-flex; align-items:center; background:color-mix(in srgb,currentColor 8%,transparent); border:1px solid currentColor; border-radius:8px; font-size:13px; padding:6px 12px; }
 #work .failed { color:#fa787b; }
 #work .step[open] { border-left:2px solid var(--accent); padding-left:15px; }

@@ -126,7 +126,7 @@ function startAnalysis(ui){
   const asset=e=>e.symbol||e.asset;
   const quantity=e=>(e.normalized??e.raw_amount+" raw")+" "+asset(e)+(e.token_id!=null?" #"+e.token_id:"");
   let data,record,visual,animation,model,reportRows=[],summary="",sections=[];
-  let collapsed=new Set(),extras=new Map();
+  let collapsed=new Set(),extras=new Map(),graphLabels=new Map();
   if(eth)provider.onchange=()=>location.href=url(path,q,evm());
   else if(action==="merkle")provider.onchange=()=>location.href=provider.value==="demo"?"/?mode=demo":
     "/merkle?"+new URLSearchParams({mode:provider.value,q});
@@ -330,6 +330,8 @@ function startAnalysis(ui){
     if(!entries.size)add(q,"Search input","#60a5fa");
     for(const [id,n] of entries){
       if(types.has(id)){n.title=types.get(id);n.color="#a78bfa";}
+      const label=graphLabels.get(id);
+      if(label?.evidence?.length){n.title=label.display_name;n.color="#50e4bf";n.search.push(label.display_name);}
       if(id===q.toLowerCase())n.color="#50e4bf";
     }
     const focus=entries.has(q.toLowerCase())?q.toLowerCase():entries.keys().next().value;
@@ -380,7 +382,7 @@ function startAnalysis(ui){
       '<div class="inline">'+pivot("/contract",id,"Full inspection")+pivot("/funds",id,"Trace from here")+
       '<button class="quiet" id="up">Expand upstream</button><button class="quiet" id="down">Expand downstream</button>'+
       '<button class="quiet" id="collapse">Collapse / restore</button></div>'+
-      fold("Available records",info));
+      fold("Available records",info)+fold("Address attribution evidence",graphLabels.get(id)?.evidence||[]));
     $("up").onclick=()=>expandAccount(id,"backward");
     $("down").onclick=()=>expandAccount(id,"forward");
     $("collapse").onclick=()=>{
@@ -453,6 +455,9 @@ function startAnalysis(ui){
       const draw=()=>showGraph(accountModel(),inspectAccount);
       $("relation").onchange=draw;
       draw();
+      const addresses=model.nodes.map(n=>n.id).filter(id=>/^0x[0-9a-f]{40}$/.test(id)).slice(0,100);
+      if(addresses.length)fetch("/api/address-labels?"+new URLSearchParams({network:"ethereum",addresses:addresses.join(",")}))
+        .then(r=>r.ok?r.json():null).then(d=>{if(!d)return;graphLabels=new Map(Object.entries(d.labels));draw();}).catch(()=>{});
     }else{
       showGraph(merkleModel(),openHash);
       if($("animate"))$("animate").onclick=replay;

@@ -3,6 +3,7 @@
 const $ = id=>document.getElementById(id);
 if (!$("work")) return;
 const {path,mode} = $("work").dataset;
+if(path==="/attribution") return;
 const params = new URLSearchParams(location.search);
 document.querySelector(".brand").href="/overview?mode="+mode;
 const escape = value=>String(value??"Unavailable").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
@@ -437,7 +438,7 @@ function start() {
 if(["/merkle","/contract","/funds","/vault"].includes(path)){
   startAnalysis({$,escape,short,date,url,link,copy,panel,facts,fold,table,storage,warn,message,request,job,provenance,
     results,params,mode,path,pdf});
-} else start();
+} else if(path!=="/attribution") start();
 
 // Produce an offline, paginated PDF with the same graph and UTF-8 case labels as the UI.
 async function pdf(report,visual=graph) {
